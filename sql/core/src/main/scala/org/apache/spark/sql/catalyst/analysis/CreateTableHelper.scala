@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.{SQLConfHelper, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, RowOrdering}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, ResolveDefaultColumns, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, ResolveDefaultColumns, TypeUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.catalyst.util.{ResolveDefaultColumns => DefaultCols}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.command.{CreateDataSourceTableCommand, Cre
 import org.apache.spark.sql.execution.datasources.{BucketingUtils, CreateTable => CreateTableV1, PartitioningUtils}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Utils
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
-import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType, VectorDataType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
 
@@ -493,6 +493,9 @@ private[sql] object CreateTableHelper extends SQLConfHelper with Logging with Al
         schema.filter(f => normalizedBucketSpec.bucketColumnNames.contains(f.name))
           .foreach { field =>
             if (!BucketingUtils.canBucketOn(field.dataType)) {
+              if (field.dataType.isInstanceOf[VectorDataType]) {
+                TypeUtils.failUnsupportedDataType(field.dataType, conf)
+              }
               throw QueryCompilationErrors.invalidBucketColumnDataTypeError(field.dataType)
             }
           }

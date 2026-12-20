@@ -745,6 +745,8 @@ trait V2CreateTablePlan extends LogicalPlan {
     name.asInstanceOf[ResolvedIdentifier].identifier
   }
 
+  def writeDistributionMode: WriteDistributionMode
+
   /** The requested write ordering, empty when the statement did not ask for one. */
   def writeOrdering: Seq[V2SortOrder]
 

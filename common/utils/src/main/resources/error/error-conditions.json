@@ -4460,7 +4460,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column."
     ],
     "sqlState" : "42601"
   },
@@ -5910,6 +5910,12 @@
       "Parameterized query must either use positional, or named parameters, but not both."
     ],
     "sqlState" : "42613"
+  },
+  "INVALID_RANGE_DISTRIBUTION_COLUMN_DATA_TYPE" : {
+    "message" : [
+      "Cannot use <type> as a range distribution key for table writes."
+    ],
+    "sqlState" : "0A000"
   },
   "INVALID_REBALANCE_BY_SIZE_HINT_PARAMETER" : {
     "message" : [

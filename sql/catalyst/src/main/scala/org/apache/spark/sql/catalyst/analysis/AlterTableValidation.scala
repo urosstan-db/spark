@@ -19,11 +19,13 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, AlterColumns, AlterColumnSpec, AlterTableClusterBy, AlterTableCommand, QualifiedColType, RenameColumn, ReplaceColumns}
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.connector.catalog.{Table, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
+import org.apache.spark.util.ArrayImplicits._
 
 /** Validates ALTER TABLE commands after their tables and columns have been resolved. */
 private[sql] object AlterTableValidation {
@@ -54,6 +56,16 @@ private[sql] object AlterTableValidation {
       }
     }
 
+    def checkRetainedKeys(table: Table)(resolve: Seq[String] => Option[StructField]): Unit = {
+      val rangeOrdering = if (table.writeDistributionMode() == WriteDistributionMode.RANGE) {
+        WriteDistributionAndOrdering.writeOrderingOf(table)
+      } else {
+        Nil
+      }
+      CreateTableValidation.checkVectorKeys(
+        table.partitioning().toImmutableArraySeq, rangeOrdering)(resolve)
+    }
+
     alter match {
       case AddColumns(table: ResolvedTable, colsToAdd) =>
         colsToAdd.foreach { colToAdd =>
@@ -62,9 +74,16 @@ private[sql] object AlterTableValidation {
         checkColumnNameDuplication(colsToAdd)
         checkNoCollationsInMapKeys(colsToAdd)
 
-      case ReplaceColumns(_: ResolvedTable, colsToAdd) =>
+      case ReplaceColumns(table: ResolvedTable, colsToAdd) =>
         checkColumnNameDuplication(colsToAdd)
         checkNoCollationsInMapKeys(colsToAdd)
+        if (alter.conf.isVectorTypeEnabled &&
+            colsToAdd.exists(_.dataType.existsRecursively(_.isInstanceOf[VectorDataType]))) {
+          val schema = StructType(colsToAdd.map(col => StructField(col.colName, col.dataType)))
+          checkRetainedKeys(table.table) { path =>
+            WriteDistributionAndOrdering.findColumn(schema, path, alter.conf.resolver).map(_._2)
+          }
+        }
 
       case RenameColumn(table: ResolvedTable, col: ResolvedFieldName, newName) =>
         checkColumnNotExists("rename", col.path :+ newName, table.schema)
@@ -131,6 +150,14 @@ private[sql] object AlterTableValidation {
                     "originType" -> errors.toSQLType(field.dataType),
                     "newName" -> errors.toSQLId(fieldName),
                     "newType" -> errors.toSQLType(newDataType)))
+              }
+              if (newDataType.isInstanceOf[VectorDataType] && newDataType != field.dataType &&
+                  alter.conf.isVectorTypeEnabled) {
+                checkRetainedKeys(table.table) { path =>
+                  Option.when(path.corresponds(col.name)(alter.conf.resolver)) {
+                    field.copy(dataType = newDataType)
+                  }
+                }
               }
             }
             if (nullable.isDefined) {

@@ -20,10 +20,13 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.logical.{V2CreateTableAsSelectPlan, V2CreateTablePlan}
 import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.connector.catalog.{TableCatalog, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, NamedReference, SortedBucketTransform}
-import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
+import org.apache.spark.sql.connector.expressions.{BucketTransform, ClusterByTransform, IdentityTransform, NamedReference, SortedBucketTransform, SortOrder, Transform}
+import org.apache.spark.sql.errors.DataTypeErrors.{toSQLId, toSQLType}
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{StructField, VectorDataType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
 
@@ -32,6 +35,40 @@ import org.apache.spark.util.ArrayImplicits._
  * and generated columns.
  */
 private[sql] object CreateTableValidation {
+  def checkVectorKeys(
+      partitioning: Seq[Transform],
+      rangeOrdering: Seq[SortOrder])(
+      resolve: Seq[String] => Option[StructField]): Unit = {
+    def vectorField(ref: NamedReference): Option[StructField] = {
+      resolve(ref.fieldNames().toImmutableArraySeq).filter(_.dataType.isInstanceOf[VectorDataType])
+    }
+
+    def checkBucket(ref: NamedReference): Unit = vectorField(ref).foreach { field =>
+      throw QueryCompilationErrors.invalidBucketColumnDataTypeError(field.dataType)
+    }
+
+    partitioning.foreach {
+      case IdentityTransform(ref) =>
+        vectorField(ref).foreach { field =>
+          throw QueryCompilationErrors.invalidPartitionColumnDataTypeError(field)
+        }
+      case bucket: BucketTransform => bucket.columns.foreach(checkBucket)
+      case bucket: SortedBucketTransform => bucket.columns.foreach(checkBucket)
+      case _ =>
+    }
+
+    rangeOrdering.iterator.map(_.expression()).collect {
+      case ref: NamedReference => ref
+      case IdentityTransform(ref) => ref
+    }.foreach { ref =>
+      vectorField(ref).foreach { field =>
+        throw new AnalysisException(
+          errorClass = "INVALID_RANGE_DISTRIBUTION_COLUMN_DATA_TYPE",
+          messageParameters = Map("type" -> toSQLType(field.dataType)))
+      }
+    }
+  }
+
   def validateV2CreateTablePlan(create: V2CreateTablePlan, conf: SQLConf): Unit = {
     val references = create.partitioning.flatMap(_.references).toSet
     val badReferences = references.map(_.fieldNames).flatMap { column =>
@@ -95,6 +132,19 @@ private[sql] object CreateTableValidation {
     checkNoFileTypeInColumns(
       create.writeOrdering.toSeq.flatMap(_.expression.references.toSeq),
       FileTypeColumnUsage.WriteOrderingColumn)
+
+    if (conf.isVectorTypeEnabled) {
+      val rangeOrdering = create.name match {
+        case ResolvedIdentifier(catalog: TableCatalog, _)
+            if create.writeDistributionMode == WriteDistributionMode.RANGE &&
+              WriteDistributionAndOrdering.supportsWriteDistributionAndOrdering(catalog) =>
+          create.writeOrdering
+        case _ => Nil
+      }
+      checkVectorKeys(create.partitioning, rangeOrdering) { path =>
+        create.tableSchema.findNestedField(path).map(_._2)
+      }
+    }
 
     // Validate generated column expressions
     create.columns.foreach { col =>
